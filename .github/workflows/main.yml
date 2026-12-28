@@ -2,10 +2,14 @@ name: Compilar APK
 on:
   push:
   release:
-    types: [published]
+    types: [published, edited]
+  schedule:
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: apk
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -13,27 +17,50 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: ¿Hay un zip nuevo en el release?
+        id: cambio
+        run: |
+          zip=$(gh release view base --json assets -q '.assets[]|select(.name=="GafasVR.zip").updatedAt' || true)
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            visto=$(gh release download base -p visto.txt -O - 2>/dev/null || true)
+            if [ -z "$zip" ] || [ "$zip" = "$visto" ]; then echo "seguir=no" >> "$GITHUB_OUTPUT"; exit 0; fi
+          fi
+          # Se anota antes de compilar para no repetir un zip que falla
+          if [ -n "$zip" ]; then echo "$zip" > visto.txt; gh release upload base visto.txt --clobber; fi
+          echo "seguir=si" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.cambio.outputs.seguir == 'si'
       - uses: actions/setup-java@v4
+        if: steps.cambio.outputs.seguir == 'si'
         with:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+        if: steps.cambio.outputs.seguir == 'si'
         with:
           gradle-version: '8.7'
       - name: Buscar el proyecto (repo, zip o release base)
+        if: steps.cambio.outputs.seguir == 'si'
         run: |
-          if [ ! -f settings.gradle.kts ]; then
-            [ -f GafasVR.zip ] || gh release download base -p GafasVR.zip
+          # Si el aviso viene del release, manda el zip subido allí
+          if [ "$GITHUB_EVENT_NAME" = release ] || [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            gh release download base -p GafasVR.zip --clobber
             unzip -o GafasVR.zip -d fuente
+            DIR=$(dirname "$(find fuente -name settings.gradle.kts | head -n 1)")
+          else
+            if [ ! -f settings.gradle.kts ]; then
+              [ -f GafasVR.zip ] || gh release download base -p GafasVR.zip
+              unzip -o GafasVR.zip -d fuente
+            fi
+            DIR=$(dirname "$(find . -name settings.gradle.kts | head -n 1)")
           fi
-          DIR=$(dirname "$(find . -name settings.gradle.kts | head -n 1)")
           echo "DIR=$DIR" >> "$GITHUB_ENV"
       - name: Compilar
+        if: steps.cambio.outputs.seguir == 'si'
         run: cd "$DIR" && gradle assembleDebug --no-daemon
       - name: Subir APK al release base
+        if: steps.cambio.outputs.seguir == 'si'
         run: |
           cp "$DIR/app/build/outputs/apk/debug/app-debug.apk" GafasVR.apk
           gh release view base >/dev/null 2>&1 || gh release create base --title base --notes "APK compilado"
           gh release upload base GafasVR.apk --clobber
-          
